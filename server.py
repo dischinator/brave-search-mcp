@@ -367,6 +367,85 @@ if fetcher.FETCH_ENABLED:
     mcp.tool()(fetch_url)
 
 
+def _header(scope: dict, name: bytes) -> str:
+    for k, v in scope.get("headers", []):
+        if k == name:
+            return v.decode("latin-1")
+    return ""
+
+
+def _client_addr(scope: dict) -> str:
+    """Quelladresse der TCP-Verbindung, dazu X-Forwarded-For (vom Client setzbar, nur hinter Proxy aussagekräftig)."""
+    client = scope.get("client")
+    addr = f"{client[0]}:{client[1]}" if client else "?"
+    xff = _header(scope, b"x-forwarded-for")
+    return f"{addr} (X-Forwarded-For {xff[:200]!r})" if xff else addr
+
+
+class SessionLogMiddleware:
+    """Loggt Start (initialize) und Ende (DELETE) einer MCP-Session mit Quelladresse, Client-Name und User-Agent."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope.get("path", "").rstrip("/") != "/mcp":
+            await self.app(scope, receive, send)
+            return
+        method, sid = scope.get("method"), _header(scope, b"mcp-session-id")
+        if method == "DELETE" and sid:
+            log.info("MCP-Session %s beendet von %s", sid[:64], _client_addr(scope))
+        if method != "POST" or sid:  # nur initialize kommt ohne Session-ID
+            await self.app(scope, receive, send)
+            return
+
+        # Body puffern, um clientInfo zu lesen, und danach unverändert an die App weiterreichen
+        body = b""
+        while True:
+            msg = await receive()
+            if msg["type"] != "http.request":
+                return  # Client hat die Verbindung getrennt
+            body += msg.get("body", b"")
+            if not msg.get("more_body"):
+                break
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            payload = None
+        init = next((m for m in (payload if isinstance(payload, list) else [payload])
+                     if isinstance(m, dict) and m.get("method") == "initialize"), None)
+
+        replayed = False
+
+        async def replay() -> dict:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            return await receive()
+
+        if init is None:
+            await self.app(scope, replay, send)
+            return
+
+        info = (init.get("params") or {}).get("clientInfo") or {}
+        client = f"{str(info.get('name', '?'))[:80]!r} {str(info.get('version', '?'))[:40]!r}"
+        ua = _header(scope, b"user-agent")[:200]
+
+        async def send_logged(message: dict) -> None:
+            if message["type"] == "http.response.start":
+                new_sid = dict(message.get("headers", [])).get(b"mcp-session-id", b"").decode("latin-1")
+                if new_sid:
+                    log.info("MCP-Session %s gestartet von %s, Client %s, User-Agent %r",
+                             new_sid, _client_addr(scope), client, ua)
+                else:
+                    log.warning("MCP-initialize ohne Session von %s abgelehnt (HTTP %s), Client %s, User-Agent %r",
+                                _client_addr(scope), message.get("status"), client, ua)
+            await send(message)
+
+        await self.app(scope, replay, send_logged)
+
+
 class BearerAuthMiddleware:
     """Einfache Bearer-Token-Prüfung (nur aktiv, wenn MCP_AUTH_TOKEN gesetzt ist). /health bleibt offen."""
 
@@ -378,6 +457,8 @@ class BearerAuthMiddleware:
         if scope["type"] == "http" and scope.get("path") != "/health":
             auth = dict(scope.get("headers", [])).get(b"authorization", b"")
             if not hmac.compare_digest(auth, self.expected):
+                log.warning("Zugriff ohne gültiges Token abgewiesen: %s %s von %s, User-Agent %r", scope.get("method"),
+                            scope.get("path"), _client_addr(scope), _header(scope, b"user-agent")[:200])
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"application/json"), (b"www-authenticate", b"Bearer")]})
                 await send({"type": "http.response.body", "body": b'{"error":"unauthorized"}'})
@@ -395,7 +476,8 @@ def build_http_app() -> Any:
         return JSONResponse({"status": "ok", "api_key": bool(BRAVE_API_KEY)})
 
     app.router.routes.append(Route("/health", health))
-    return BearerAuthMiddleware(app, AUTH_TOKEN) if AUTH_TOKEN else app
+    logged = SessionLogMiddleware(app)
+    return BearerAuthMiddleware(logged, AUTH_TOKEN) if AUTH_TOKEN else logged
 
 
 def main() -> None:

@@ -79,6 +79,8 @@ curl http://localhost:8000/health
 
 MCP-Endpunkt: `http://localhost:8000/mcp`. Der Port ist in `docker-compose.yml` nur an `127.0.0.1` gebunden. Für den Zugriff aus dem Netz die Bindung ändern **und** `MCP_AUTH_TOKEN` setzen, am besten mit TLS-Reverse-Proxy davor.
 
+Jeder Session-Start wird mit Session-ID, Quelladresse, Client-Name und -Version aus `initialize` und User-Agent geloggt (`MCP-Session … gestartet von …`), das Ende per `DELETE` ebenso. Abgewiesene Zugriffe ohne gültiges Token erscheinen als Warnung. Hinter Docker-Portweiterleitung auf dem Mac ist die Quelladresse immer das Gateway der VM. Aussagekräftig wird sie erst bei Zugriff aus dem Netz. `X-Forwarded-For` wird mitgeloggt, kann aber vom Client gefälscht werden und zählt nur hinter einem eigenen Proxy.
+
 ## Client-Anbindung
 
 Claude Code:
